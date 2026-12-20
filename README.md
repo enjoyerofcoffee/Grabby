@@ -1,4 +1,4 @@
-# Grabby
+#  <img src="Resources/AppIcon.png" width="44" align="absmiddle"> Grabby
 
 A tiny macOS menu-bar app that lets you move and resize windows by dragging anywhere inside them while holding a modifier key, like window managers on Linux/X11.
 
