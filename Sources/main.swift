@@ -89,6 +89,44 @@ func window(at p: CGPoint) -> AXUIElement? {
     return nil
 }
 
+// MARK: - Background AX worker
+// Slow apps (Java, Electron) answer Accessibility calls slowly. Doing those calls on the
+// event-tap thread would stall the mouse, so moves are queued here and coalesced to the latest.
+
+final class AXWorker {
+    private let queue = DispatchQueue(label: "grabby.ax", qos: .userInteractive)
+    private let lock = NSLock()
+    private var pending: (win: AXUIElement, pos: CGPoint?, size: CGSize?)?
+    private var running = false
+
+    func submit(_ w: AXUIElement, pos: CGPoint?, size: CGSize?) {
+        lock.lock()
+        if let p = pending, CFEqual(p.win, w) {
+            pending = (w, pos ?? p.pos, size ?? p.size)
+        } else {
+            pending = (w, pos, size)
+        }
+        let start = !running
+        running = true
+        lock.unlock()
+        if start { queue.async { self.drain() } }
+    }
+
+    private func drain() {
+        while true {
+            lock.lock()
+            guard let p = pending else { running = false; lock.unlock(); return }
+            pending = nil
+            lock.unlock()
+            if let pos = p.pos { axSetPoint(p.win, pos) }
+            if let size = p.size { axSetSize(p.win, size) }
+        }
+    }
+
+    /// Waits until everything queued so far has been applied.
+    func flush() { queue.sync { } }
+}
+
 // MARK: - Snap preview overlay
 
 final class SnapPreview {
@@ -126,6 +164,7 @@ final class Grabby {
     var snapEnabled = true
     var modifier: Modifier = .command
     private lazy var preview = SnapPreview()
+    private let worker = AXWorker()
     private var restoreTarget: CGSize?   // size to restore on the first drag of a snapped window
     private var memory: [(win: AXUIElement, original: CGSize, snapped: CGSize)] = []
     private var snapRectNS: CGRect?   // target frame in AppKit (bottom-left origin) coordinates
@@ -142,6 +181,7 @@ final class Grabby {
 
     func start() -> Bool {
         guard tap == nil else { return true }
+        AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), 0.5)
         let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp,
                                     .rightMouseDown, .rightMouseDragged, .rightMouseUp]
         let mask = types.reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
@@ -276,14 +316,13 @@ final class Grabby {
                     let relX = startSize.width > 0 ? (startMouse.x - startOrigin.x) / startSize.width : 0.5
                     let relY = startSize.height > 0 ? (startMouse.y - startOrigin.y) / startSize.height : 0.5
                     let newOrigin = CGPoint(x: loc.x - relX * target.width, y: loc.y - relY * target.height)
-                    axSetSize(w, target)
-                    axSetPoint(w, newOrigin)
+                    worker.submit(w, pos: newOrigin, size: target)
                     startMouse = loc
                     startOrigin = newOrigin
                     startSize = target
                     return nil
                 }
-                axSetPoint(w, CGPoint(x: startOrigin.x + dx, y: startOrigin.y + dy))
+                worker.submit(w, pos: CGPoint(x: startOrigin.x + dx, y: startOrigin.y + dy), size: nil)
                 updateSnap(at: loc)
             } else {
                 var newW = anchorLeft ? startSize.width - dx : startSize.width + dx
@@ -292,13 +331,14 @@ final class Grabby {
                 newH = max(minSize.height, newH)
                 let newX = anchorLeft ? startOrigin.x + startSize.width - newW : startOrigin.x
                 let newY = anchorTop ? startOrigin.y + startSize.height - newH : startOrigin.y
-                if anchorLeft || anchorTop { axSetPoint(w, CGPoint(x: newX, y: newY)) }
-                axSetSize(w, CGSize(width: newW, height: newH))
+                worker.submit(w, pos: (anchorLeft || anchorTop) ? CGPoint(x: newX, y: newY) : nil,
+                              size: CGSize(width: newW, height: newH))
             }
             return nil
 
         case .leftMouseUp, .rightMouseUp:
             guard mode != .none else { return pass }
+            worker.flush()
             if mode == .move, let w = win, let r = snapRectNS {
                 let primaryH = NSScreen.screens.first?.frame.height ?? 0
                 let origin = CGPoint(x: r.minX, y: primaryH - r.maxY)
